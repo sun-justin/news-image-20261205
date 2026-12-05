@@ -36,51 +36,71 @@ BLACK = (0, 0, 0)
 CREAM = (252, 248, 238)
 
 
+
 # ---------------------------------------------------------------- canvas
+# A tiny RGB raster. Pixels live in one flat bytearray, three bytes per
+# pixel, row-major. Every draw call clips to the page; nothing outside the
+# 1024x1024 sheet can ever be written.
+import math
+
+
 class Canvas:
     def __init__(self, w, h, bg):
         self.w = w
         self.h = h
-        self.px = bytearray(bg * (w * h))
+        self.px = bytearray(bytes(bg) * (w * h))
+
+    def _off(self, x, y):
+        return (y * self.w + x) * 3
 
     def set(self, x, y, c):
+        """Plot one pixel, silently ignoring out-of-bounds coordinates."""
         if 0 <= x < self.w and 0 <= y < self.h:
-            i = (y * self.w + x) * 3
-            self.px[i], self.px[i + 1], self.px[i + 2] = c
+            i = self._off(x, y)
+            self.px[i:i + 3] = bytes(c)
 
     def hline(self, x0, x1, y, c, t=1):
-        if x1 < x0:
-            x0, x1 = x1, x0
-        for yy in range(y, y + t):
-            for x in range(max(0, x0), min(self.w, x1 + 1)):
-                self.set(x, yy, c)
+        """Horizontal bar from x0 to x1 inclusive, t rows tall, starting at y."""
+        if y >= self.h or y + t <= 0:
+            return
+        lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
+        lo = max(0, lo)
+        hi = min(self.w - 1, hi)
+        if lo > hi:
+            return
+        run = bytes(c) * (hi - lo + 1)
+        for yy in range(max(0, y), min(self.h, y + t)):
+            i = self._off(lo, yy)
+            self.px[i:i + len(run)] = run
 
     def vline(self, x, y0, y1, c, t=1):
-        if y1 < y0:
-            y0, y1 = y1, y0
-        for xx in range(x, x + t):
-            for y in range(max(0, y0), min(self.h, y1 + 1)):
-                self.set(xx, y, c)
+        """Vertical bar from y0 to y1 inclusive, t columns wide, starting at x."""
+        if x >= self.w or x + t <= 0:
+            return
+        lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+        lo = max(0, lo)
+        hi = min(self.h - 1, hi)
+        for xx in range(max(0, x), min(self.w, x + t)):
+            for yy in range(lo, hi + 1):
+                self.set(xx, yy, c)
 
     def line(self, x0, y0, x1, y1, c, t=1):
-        dx, dy = abs(x1 - x0), -abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err = dx + dy
-        x, y = x0, y0
-        while True:
+        """Straight segment, drawn by walking the longer axis (DDA)."""
+        dx, dy = x1 - x0, y1 - y0
+        steps = max(abs(dx), abs(dy))
+        half = t // 2
+        if steps == 0:
             for a in range(t):
                 for b in range(t):
-                    self.set(x + a - t // 2, y + b - t // 2, c)
-            if x == x1 and y == y1:
-                break
-            e2 = 2 * err
-            if e2 >= dy:
-                err += dy
-                x += sx
-            if e2 <= dx:
-                err += dx
-                y += sy
+                    self.set(x0 + a - half, y0 + b - half, c)
+            return
+        for s in range(steps + 1):
+            fx = x0 + dx * s / steps
+            fy = y0 + dy * s / steps
+            ix, iy = int(round(fx)), int(round(fy))
+            for a in range(t):
+                for b in range(t):
+                    self.set(ix + a - half, iy + b - half, c)
 
     def rect(self, x, y, w, h, c):
         for yy in range(y, y + h):
@@ -93,243 +113,237 @@ class Canvas:
         self.vline(x + w - t, y, y + h - 1, c, t)
 
     def circle(self, cx, cy, r, c, fill=True):
+        if r < 0:
+            return
         if fill:
-            for yy in range(cy - r, cy + r + 1):
-                dx = int((r * r - (yy - cy) ** 2) ** 0.5)
-                self.hline(cx - dx, cx + dx, yy, c)
+            for dy in range(-r, r + 1):
+                half = math.isqrt(max(0, r * r - dy * dy))
+                self.hline(cx - half, cx + half, cy + dy, c)
         else:
-            for a in range(360):
-                import math
-                x = int(round(cx + r * math.cos(math.radians(a))))
-                y = int(round(cy + r * math.sin(math.radians(a))))
-                self.set(x, y, c)
+            # outline: step around the circumference in even angular steps
+            n = max(12, int(2 * math.pi * r) + 1)
+            for k in range(n):
+                ang = 2 * math.pi * k / n
+                self.set(int(round(cx + r * math.cos(ang))),
+                         int(round(cy + r * math.sin(ang))), c)
 
     def ellipse(self, cx, cy, rx, ry, c):
-        for yy in range(cy - ry, cy + ry + 1):
-            t = (yy - cy) / ry if ry else 0
-            dx = int(rx * (max(0.0, 1 - t * t)) ** 0.5)
-            self.hline(cx - dx, cx + dx, yy, c)
+        if rx <= 0 or ry <= 0:
+            return
+        for dy in range(-ry, ry + 1):
+            # integer-exact half-width: rx * sqrt(ry^2 - dy^2) / ry
+            half = (rx * math.isqrt(ry * ry - dy * dy)) // ry
+            self.hline(cx - half, cx + half, cy + dy, c)
 
     def polygon(self, pts, c):
-        # scanline fill of a simple polygon
-        ys = [p[1] for p in pts]
-        for y in range(max(0, min(ys)), min(self.h, max(ys) + 1)):
-            xs = []
-            n = len(pts)
-            for i in range(n):
-                x0, y0 = pts[i]
-                x1, y1 = pts[(i + 1) % n]
-                if (y0 <= y < y1) or (y1 <= y < y0):
-                    xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
-            xs.sort()
-            for i in range(0, len(xs) - 1, 2):
-                self.hline(int(round(xs[i])), int(round(xs[i + 1])), y, c)
+        """Fill a simple polygon by scanning rows and pairing edge crossings."""
+        if len(pts) < 3:
+            return
+        edges = []
+        n = len(pts)
+        for i in range(n):
+            ax, ay = pts[i]
+            bx, by = pts[(i + 1) % n]
+            if ay != by:
+                edges.append((ax, ay, bx, by))
+        ymin = max(0, min(p[1] for p in pts))
+        ymax = min(self.h - 1, max(p[1] for p in pts))
+        for y in range(ymin, ymax + 1):
+            hits = []
+            for ax, ay, bx, by in edges:
+                if (ay <= y < by) or (by <= y < ay):
+                    hits.append(ax + (y - ay) * (bx - ax) / (by - ay))
+            hits.sort()
+            for k in range(0, len(hits) - 1, 2):
+                self.hline(int(round(hits[k])), int(round(hits[k + 1])), y, c)
 
     def vgrad(self, x, y, w, h, c0, c1):
-        for yy in range(h):
-            t = yy / max(1, h - 1)
-            c = tuple(int(c0[i] + (c1[i] - c0[i]) * t) for i in range(3))
-            self.hline(x, x + w - 1, y + yy, c)
+        """Vertical blend from c0 at the top to c1 at the bottom."""
+        for row in range(h):
+            f = row / max(1, h - 1)
+            shade = tuple(round(c0[i] + (c1[i] - c0[i]) * f) for i in range(3))
+            self.hline(x, x + w - 1, y + row, shade)
 
     def to_png(self):
-        raw = bytearray()
         stride = self.w * 3
+        raw = bytearray()
         for y in range(self.h):
-            raw.append(0)
+            raw.append(0)  # filter: none
             raw += self.px[y * stride:(y + 1) * stride]
-        comp = zlib.compress(bytes(raw), 9)
+        blob = zlib.compress(bytes(raw), 9)
 
-        def chunk(kind, data):
-            out = struct.pack(">I", len(data)) + kind + data
-            return out + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        def pack(kind, payload):
+            head = struct.pack('>I', len(payload)) + kind + payload
+            return head + struct.pack('>I', zlib.crc32(kind + payload) & 0xFFFFFFFF)
 
-        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
-        png = b"\x89PNG\r\n\x1a\n"
-        png += chunk(b"IHDR", ihdr)
-        png += chunk(b"IDAT", comp)
-        png += chunk(b"IEND", b"")
-        return png
+        head = struct.pack('>IIBBBBB', self.w, self.h, 8, 2, 0, 0, 0)
+        return (b'\x89PNG\r\n\x1a\n' + pack(b'IHDR', head)
+                + pack(b'IDAT', blob) + pack(b'IEND', b''))
 
-# ---------------------------------------------------------------- vector font
-# Hand-drawn single-stroke serif glyphs on a 10 x 12 grid (baseline y=12,
-# descenders to y=15). Each glyph: (advance width, [strokes]); a stroke is
-# a polyline "x,y x,y ...". Vertical stems get small serif ticks at their
-# ends when rendered, which is what makes the face read as a serif face.
+# ---------------------------------------------------------------- bitmap font
+# A 5-wide bitmap face, drawn cell by cell. Each glyph is nine rows of five
+# cells ('#' = ink, '.' = empty): rows 0-6 are the cap / x-height zone,
+# rows 7-8 hold descenders (g, j, p, q, y, comma). Capitals use rows 0-6,
+# lowercase letters sit on rows 2-6, digits on rows 0-6. One bitmap cell is
+# CELL grid units wide, so a glyph is about as wide as the old face and all
+# the layout widths in the page code still hold. Bold is a second pass
+# shifted one pixel right.
+CELL = 1.5
+TRACK = 0.2  # cells of air between glyphs
+
 GLYPHS = {
-    'A': (9, ['1,12 5,0 9,12', '3,8 7,8']),
-    'B': (9, ['1,0 1,12', '1,0 6,0 8,1 9,3 8,5 6,6 1,6',
-              '1,6 6,6 8,7 9,9 8,11 6,12 1,12']),
-    'C': (9, ['8,1 6,0 4,0 2,2 1,4 1,8 2,10 4,12 6,12 8,11']),
-    'D': (9, ['1,0 1,12', '1,0 6,0 8,2 9,4 9,8 8,10 6,12 1,12']),
-    'E': (8, ['1,0 1,12', '1,0 7,0', '1,6 6,6', '1,12 7,12']),
-    'F': (8, ['1,0 1,12', '1,0 7,0', '1,6 6,6']),
-    'G': (9, ['8,1 6,0 4,0 2,2 1,4 1,8 2,10 4,12 6,12 8,11 8,8 5,8']),
-    'H': (9, ['1,0 1,12', '9,0 9,12', '1,6 9,6']),
-    'I': (5, ['2,0 2,12']),
-    'J': (8, ['7,0 7,11 6,12 3,12 2,11', '5,0 8,0']),
-    'K': (9, ['1,0 1,12', '8,0 1,7', '3,5 8,12']),
-    'L': (8, ['1,0 1,12', '1,12 7,12']),
-    'M': (11, ['1,12 1,0 5,8 9,0 9,12']),
-    'N': (10, ['1,12 1,0 9,12 9,0']),
-    'O': (10, ['5,0 8,1 9,3 9,9 8,11 5,12 2,11 1,9 1,3 2,1 5,0']),
-    'P': (9, ['1,0 1,12', '1,0 6,0 8,1 9,3 8,5 6,6 1,6']),
-    'Q': (10, ['5,0 8,1 9,3 9,9 8,11 5,12 2,11 1,9 1,3 2,1 5,0',
-               '6,9 9,12']),
-    'R': (9, ['1,0 1,12', '1,0 6,0 8,1 9,3 8,5 6,6 1,6', '5,6 9,12']),
-    'S': (9, ['8,1 6,0 4,0 2,1 1,3 1,5 3,6 6,6 8,7 9,9 8,11 6,12 3,12 1,11']),
-    'T': (9, ['1,0 9,0', '5,0 5,12']),
-    'U': (9, ['1,0 1,9 2,11 4,12 6,12 8,11 9,9 9,0']),
-    'V': (9, ['1,0 5,12 9,0']),
-    'W': (12, ['1,0 3,12 6,4 8,12 11,0']),
-    'X': (9, ['1,0 9,12', '9,0 1,12']),
-    'Y': (9, ['1,0 5,6 9,0', '5,6 5,12']),
-    'Z': (9, ['1,0 9,0 1,12 9,12']),
-    'a': (8, ['7,5 8,6 8,11 7,12 4,12 3,11 3,7 4,5 7,5', '8,5 8,12']),
-    'b': (8, ['2,0 2,12', '2,7 5,5 7,6 8,8 7,11 5,12 2,12']),
-    'c': (8, ['8,6 7,5 4,5 3,7 3,10 4,12 7,12 8,11']),
-    'd': (8, ['7,0 7,12', '7,7 4,5 2,6 1,8 2,11 4,12 7,12']),
-    'e': (8, ['7,6 6,5 4,5 3,7 3,10 4,12 7,12 8,11', '3,8 8,8']),
-    'f': (7, ['5,12 5,2 6,0 8,0', '3,4 7,4']),
-    'g': (8, ['7,5 8,6 8,11 7,12 4,12 3,11 3,7 4,5 7,5',
-              '8,5 8,13 7,15 4,15 3,14']),
-    'h': (8, ['2,0 2,12', '2,7 5,5 7,6 8,8 8,12']),
-    'i': (4, ['2,0 2,1', '2,5 2,12']),
-    'j': (4, ['2,0 2,1', '2,5 2,13 1,15']),
-    'k': (8, ['2,0 2,12', '7,5 2,9', '4,7 8,12']),
-    'l': (4, ['2,0 2,12']),
-    'm': (11, ['2,5 2,12', '2,5 4,5 5,6 5,12', '5,5 7,5 8,6 8,12']),
-    'n': (8, ['2,5 2,12', '2,5 4,5 6,6 6,12']),
-    'o': (8, ['4,5 6,5 7,7 7,10 6,12 4,12 3,10 3,7 4,5']),
-    'p': (8, ['2,5 2,15', '2,7 5,5 7,6 8,8 7,11 5,12 2,12']),
-    'q': (8, ['7,5 7,15', '7,7 4,5 2,6 1,8 2,11 4,12 7,12']),
-    'r': (7, ['2,5 2,12', '2,7 4,5 6,5 7,6']),
-    's': (8, ['7,5 5,5 3,6 3,8 5,9 7,9 8,11 7,12 4,12 3,11']),
-    't': (7, ['4,0 4,12 5,12 6,11', '2,4 6,4']),
-    'u': (8, ['2,5 2,11 3,12 5,12 6,11 6,5', '6,5 6,12']),
-    'v': (8, ['1,5 4,12 7,5']),
-    'w': (11, ['1,5 3,12 5,6 7,12 9,5']),
-    'x': (8, ['1,5 7,12', '7,5 1,12']),
-    'y': (8, ['1,5 4,11 7,5', '4,11 4,14 3,15 1,15']),
-    'z': (8, ['1,5 7,5 1,12 7,12']),
-    '0': (9, ['4,0 6,0 8,2 9,4 9,8 8,10 6,12 4,12 2,10 1,8 1,4 2,2 4,0']),
-    '1': (7, ['3,2 5,0 5,12', '2,12 6,12']),
-    '2': (9, ['2,2 4,0 6,0 8,2 8,4 3,12 8,12']),
-    '3': (9, ['2,1 5,0 7,0 8,2 7,4 5,5 7,6 8,8 7,11 5,12 2,12']),
-    '4': (9, ['6,0 6,12', '2,8 8,8', '6,0 1,8']),
-    '5': (9, ['8,0 2,0 2,5 6,5 8,6 8,9 7,11 5,12 2,12']),
-    '6': (9, ['8,1 6,0 4,1 3,3 3,8 4,11 6,12 8,11 9,9 9,7 7,5 4,5']),
-    '7': (9, ['1,0 9,0 5,12']),
-    '8': (9, ['4,0 6,0 8,2 8,4 6,6 4,6 2,4 2,2 4,0',
-              '4,6 6,6 8,8 8,10 6,12 4,12 2,10 2,8 4,6']),
-    '9': (9, ['2,11 4,12 6,11 7,9 7,4 6,1 4,0 2,1 1,3 1,5 3,7 6,7']),
-    ' ': (4, []),
-    '.': (4, ['2,11 2,12']),
-    ',': (4, ['2,11 2,12 1,14']),
-    ':': (4, ['2,5 2,6', '2,11 2,12']),
-    ';': (4, ['2,5 2,6', '2,11 2,12 1,14']),
-    '!': (4, ['2,0 2,9', '2,11 2,12']),
-    '?': (8, ['2,2 3,0 6,0 7,2 7,4 5,6 5,8', '5,11 5,12']),
-    "'": (4, ['2,0 1,3']),
-    '"': (6, ['2,0 1,3', '5,0 4,3']),
-    '(': (5, ['4,0 2,3 2,9 4,12']),
-    ')': (5, ['1,0 3,3 3,9 1,12']),
-    '-': (8, ['1,7 7,7']),
-    '—': (10, ['0,7 9,7']),
-    '·': (4, ['2,6 2,7']),
-    '•': (5, ['2,6 4,6 4,8 2,8 2,6']),
-    '%': (11, ['2,1 2,3 3,4 4,3 4,1 3,0 2,1',
-               '7,8 7,10 8,11 9,10 9,8 8,7 7,8', '9,0 2,12']),
-    '$': (9, ['7,1 6,0 4,0 2,1 2,4 4,5 6,5 8,6 8,9 6,12 4,12 2,11',
-              '5,0 5,12']),
-    '£': (9, ['8,1 7,0 3,0 2,2 2,5 7,5', '2,8 7,8', '2,5 2,11 3,12 7,12']),
-    '€': (9, ['8,2 6,0 4,1 3,3 3,9 4,11 6,12 8,10', '2,5 6,5', '2,8 6,8']),
-    '/': (8, ['7,0 2,12']),
-    '&': (9, ['7,0 5,1 4,3 5,5 8,7 9,9 8,11 6,12 4,12 3,11',
-              '4,3 2,5 2,7 3,9']),
-    '+': (9, ['5,3 5,11', '1,7 9,7']),
-    '=': (9, ['1,5 8,5', '1,9 8,9']),
-    '°': (6, ['2,1 4,1 5,3 4,5 2,5 1,3 2,1']),
-    '*': (8, ['4,2 4,10', '1,4 7,8', '7,4 1,8']),
-    '#': (10, ['4,0 3,12', '7,0 6,12', '1,4 9,4', '1,8 9,8']),
-    '@': (11, ['9,4 8,2 5,2 3,4 3,8 4,10 7,10 9,8 9,5 7,4 5,5 5,8 6,9']),
-    '_': (9, ['1,12 8,12']),
-    '[': (5, ['4,0 1,0 1,12 4,12']),
-    ']': (5, ['1,0 4,0 4,12 1,12']),
-    '<': (7, ['6,2 2,6 6,10']),
-    '>': (7, ['1,2 5,6 1,10']),
-    '~': (8, ['1,7 2,5 4,5 5,7 7,7']),
-    '\\': (8, ['1,0 7,12']),
-    '|': (4, ['2,0 2,12']),
-    '^': (8, ['1,6 4,2 7,6']),
-    '`': (5, ['2,0 4,3']),
+    'A': (6.0, '.###.|#...#|#...#|#####|#...#|#...#|#...#|.....|.....'),
+    'B': (6.0, '####.|#...#|#...#|####.|#...#|#...#|####.|.....|.....'),
+    'C': (6.0, '.####|#....|#....|#....|#....|#....|.####|.....|.....'),
+    'D': (6.0, '####.|#...#|#...#|#...#|#...#|#...#|####.|.....|.....'),
+    'E': (6.0, '#####|#....|#....|####.|#....|#....|#####|.....|.....'),
+    'F': (5.5, '#####|#....|#....|####.|#....|#....|#....|.....|.....'),
+    'G': (6.0, '.####|#....|#....|#..##|#...#|#...#|.###.|.....|.....'),
+    'H': (6.0, '#...#|#...#|#...#|#####|#...#|#...#|#...#|.....|.....'),
+    'I': (4.0, '.###.|..#..|..#..|..#..|..#..|..#..|.###.|.....|.....'),
+    'J': (5.0, '..###|...#.|...#.|...#.|...#.|#..#.|.##..|.....|.....'),
+    'K': (6.0, '#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#|.....|.....'),
+    'L': (5.5, '#....|#....|#....|#....|#....|#....|#####|.....|.....'),
+    'M': (6.5, '#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#|.....|.....'),
+    'N': (6.5, '#...#|##..#|#.#.#|#..##|#...#|#...#|#...#|.....|.....'),
+    'O': (6.0, '.###.|#...#|#...#|#...#|#...#|#...#|.###.|.....|.....'),
+    'P': (6.0, '####.|#...#|#...#|####.|#....|#....|#....|.....|.....'),
+    'Q': (6.0, '.###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#|.....|.....'),
+    'R': (6.0, '####.|#...#|#...#|####.|#.#..|#..#.|#...#|.....|.....'),
+    'S': (6.0, '.####|#....|#....|.###.|....#|....#|####.|.....|.....'),
+    'T': (6.0, '#####|..#..|..#..|..#..|..#..|..#..|..#..|.....|.....'),
+    'U': (6.0, '#...#|#...#|#...#|#...#|#...#|#...#|.###.|.....|.....'),
+    'V': (6.0, '#...#|#...#|#...#|#...#|#...#|.#.#.|..#..|.....|.....'),
+    'W': (6.5, '#...#|#...#|#...#|#.#.#|#.#.#|##.##|#...#|.....|.....'),
+    'X': (6.0, '#...#|.#.#.|..#..|..#..|..#..|.#.#.|#...#|.....|.....'),
+    'Y': (6.0, '#...#|#...#|.#.#.|..#..|..#..|..#..|..#..|.....|.....'),
+    'Z': (6.0, '#####|....#|...#.|..#..|.#...|#....|#####|.....|.....'),
+    'a': (5.5, '.....|.....|.###.|....#|.####|#...#|.###.|.....|.....'),
+    'b': (5.5, '#....|#....|####.|#...#|#...#|#...#|####.|.....|.....'),
+    'c': (5.5, '.....|.....|.####|#....|#....|#....|.####|.....|.....'),
+    'd': (5.5, '....#|....#|.####|#...#|#...#|#...#|.###.|.....|.....'),
+    'e': (5.5, '.....|.....|.###.|#...#|#####|#....|.###.|.....|.....'),
+    'f': (4.0, '..##.|.#...|.#...|####.|.#...|.#...|.#...|.....|.....'),
+    'g': (5.5, '.....|.....|.####|#...#|#...#|.###.|....#|.###.|#....'),
+    'h': (5.5, '#....|#....|####.|#...#|#...#|#...#|#...#|.....|.....'),
+    'i': (3.0, '.....|..#..|.....|.##..|..#..|..#..|.###.|.....|.....'),
+    'j': (3.5, '.....|...#.|.....|...#.|...#.|...#.|...#.|..#..|.#...'),
+    'k': (5.5, '#....|#....|#..#.|#.#..|##...|#.#..|#..#.|.....|.....'),
+    'l': (3.0, '.#...|.#...|.#...|.#...|.#...|.#...|.#...|.....|.....'),
+    'm': (6.5, '.....|.....|##.#.|#.#.#|#.#.#|#.#.#|#.#.#|.....|.....'),
+    'n': (5.5, '.....|.....|####.|#...#|#...#|#...#|#...#|.....|.....'),
+    'o': (5.5, '.....|.....|.###.|#...#|#...#|#...#|.###.|.....|.....'),
+    'p': (5.5, '.....|.....|####.|#...#|#...#|####.|#....|#....|#....'),
+    'q': (5.5, '.....|.....|.####|#...#|#...#|.###.|....#|....#|....#'),
+    'r': (4.5, '.....|.....|#.##.|##..#|#....|#....|#....|.....|.....'),
+    's': (5.5, '.....|.....|.####|#....|.###.|....#|####.|.....|.....'),
+    't': (4.0, '.#...|.#...|####.|.#...|.#...|.#...|..##.|.....|.....'),
+    'u': (5.5, '.....|.....|#...#|#...#|#...#|#...#|.###.|.....|.....'),
+    'v': (5.5, '.....|.....|#...#|#...#|#...#|.#.#.|..#..|.....|.....'),
+    'w': (6.5, '.....|.....|#...#|#.#.#|#.#.#|##.##|#...#|.....|.....'),
+    'x': (5.5, '.....|.....|#...#|.#.#.|..#..|.#.#.|#...#|.....|.....'),
+    'y': (5.5, '.....|.....|#...#|#...#|.#.#.|..#..|..#..|.#...|#....'),
+    'z': (5.5, '.....|.....|#####|...#.|..#..|.#...|#####|.....|.....'),
+    '0': (6.0, '.###.|#...#|#..##|#.#.#|##..#|#...#|.###.|.....|.....'),
+    '1': (6.0, '..#..|.##..|..#..|..#..|..#..|..#..|.###.|.....|.....'),
+    '2': (6.0, '.###.|#...#|....#|..##.|.#...|#....|#####|.....|.....'),
+    '3': (6.0, '####.|....#|....#|.###.|....#|....#|####.|.....|.....'),
+    '4': (6.0, '...#.|..##.|.#.#.|#..#.|#####|...#.|...#.|.....|.....'),
+    '5': (6.0, '#####|#....|####.|....#|....#|#...#|.###.|.....|.....'),
+    '6': (6.0, '.###.|#....|#....|####.|#...#|#...#|.###.|.....|.....'),
+    '7': (6.0, '#####|....#|...#.|..#..|..#..|.#...|.#...|.....|.....'),
+    '8': (6.0, '.###.|#...#|#...#|.###.|#...#|#...#|.###.|.....|.....'),
+    '9': (6.0, '.###.|#...#|#...#|.####|....#|....#|.###.|.....|.....'),
+    ' ': (3.5, '.....|.....|.....|.....|.....|.....|.....|.....|.....'),
+    '.': (3.5, '.....|.....|.....|.....|.....|.....|.##..|.....|.....'),
+    ',': (3.5, '.....|.....|.....|.....|.....|.....|.##..|.#...|#....'),
+    ':': (3.5, '.....|.....|.##..|.....|.....|.##..|.....|.....|.....'),
+    ';': (3.5, '.....|.....|.##..|.....|.....|.##..|..#..|.#...|#....'),
+    '!': (3.5, '.#...|.#...|.#...|.#...|.#...|.....|.#...|.....|.....'),
+    '?': (6.0, '.###.|#...#|....#|...#.|..#..|.....|..#..|.....|.....'),
+    "'": (3.0, '.#...|.#...|.....|.....|.....|.....|.....|.....|.....'),
+    '"': (4.5, '.#.#.|.#.#.|.....|.....|.....|.....|.....|.....|.....'),
+    '(': (4.0, '...#.|..#..|.#...|.#...|.#...|..#..|...#.|.....|.....'),
+    ')': (4.0, '.#...|..#..|...#.|...#.|...#.|..#..|.#...|.....|.....'),
+    '-': (6.0, '.....|.....|.....|.....|#####|.....|.....|.....|.....'),
+    '—': (7.5, '.....|.....|.....|.....|#####|.....|.....|.....|.....'),
+    '·': (3.5, '.....|.....|.....|.....|..#..|.....|.....|.....|.....'),
+    '•': (4.0, '.....|.....|.....|.###.|.###.|.....|.....|.....|.....'),
+    '%': (7.5, '.##..|#..#.|.##..|...#.|..#..|.#...|..##.|.#..#|.##..'),
+    '$': (6.0, '..#..|.####|#.#..|.###.|..#.#|####.|..#..|.....|.....'),
+    '£': (6.0, '..##.|.#...|.#...|####.|.#...|.#...|#####|.....|.....'),
+    '€': (6.0, '.####|#....|####.|#....|####.|#....|.####|.....|.....'),
+    '/': (5.5, '....#|....#|...#.|..#..|.#...|#....|#....|.....|.....'),
+    '&': (6.0, '.###.|#...#|#.#..|.#...|#.#.#|#..#.|.##.#|.....|.....'),
+    '+': (6.0, '.....|..#..|..#..|#####|..#..|..#..|.....|.....|.....'),
+    '=': (6.0, '.....|.....|#####|.....|#####|.....|.....|.....|.....'),
+    '°': (4.5, '.###.|#...#|#...#|.###.|.....|.....|.....|.....|.....'),
+    '*': (5.5, '.....|.#.#.|..#..|#####|..#..|.#.#.|.....|.....|.....'),
+    '#': (6.5, '.#.#.|.#.#.|#####|.#.#.|#####|.#.#.|.#.#.|.....|.....'),
+    '@': (7.0, '.###.|#...#|#.###|#.#.#|#.#.#|#..#.|.##..|.....|.....'),
+    '_': (6.0, '.....|.....|.....|.....|.....|.....|#####|.....|.....'),
+    '[': (4.0, '.###.|.#...|.#...|.#...|.#...|.#...|.###.|.....|.....'),
+    ']': (4.0, '.###.|...#.|...#.|...#.|...#.|...#.|.###.|.....|.....'),
+    '<': (5.5, '.....|...#.|..#..|.#...|..#..|...#.|.....|.....|.....'),
+    '>': (5.5, '.....|.#...|..#..|...#.|..#..|.#...|.....|.....|.....'),
+    '~': (6.0, '.....|.....|.....|.##.#|#..##|.....|.....|.....|.....'),
+    '\\': (5.5, '#....|#....|.#...|..#..|...#.|....#|....#|.....|.....'),
+    '|': (3.0, '..#..|..#..|..#..|..#..|..#..|..#..|..#..|.....|.....'),
+    '^': (5.5, '.....|..#..|.#.#.|#...#|.....|.....|.....|.....|.....'),
+    '`': (3.0, '..#..|.#...|.....|.....|.....|.....|.....|.....|.....'),
 }
-
-TRACK = 0.6  # extra units of space between glyphs
-
-
-def _parse(stroke):
-    pts = []
-    for tok in stroke.split():
-        x, y = tok.split(',')
-        pts.append((int(x), int(y)))
-    return pts
 
 
 def text_width(text, scale):
-    w = 0.0
+    """Pixel width of text at the given scale."""
+    total = 0.0
     for ch in text:
         g = GLYPHS.get(ch)
         if g is None:
             raise ValueError('no glyph for %r' % ch)
-        w += g[0] + TRACK
-    return w * scale
+        total += (g[0] + TRACK) * CELL
+    return total * scale
 
 
 def draw_text(cv, x, y, text, scale, color, bold=False):
-    """Draw text with baseline at y (y = bottom of cap height)."""
-    lw = max(1, int(round(scale * 1.7)))
+    """Draw text with baseline at y (y = bottom of the cap-height rows)."""
+    cs = CELL * scale
     cx = float(x)
     for ch in text:
-        adv, strokes = GLYPHS[ch]
-        for stroke in strokes:
-            pts = _parse(stroke)
-            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
-                x0 = int(round(cx + ax * scale))
-                y0 = int(round(y - 12 * scale + ay * scale))
-                x1 = int(round(cx + bx * scale))
-                y1 = int(round(y - 12 * scale + by * scale))
-                cv.line(x0, y0, x1, y1, color, lw)
+        adv, bitmap = GLYPHS[ch]
+        for r, row in enumerate(bitmap.split('|')):
+            top = y - 7 * cs + r * cs
+            y0 = int(round(top))
+            y1 = int(round(top + cs))
+            hh = max(1, y1 - y0)
+            for col, cell in enumerate(row):
+                if cell != '#':
+                    continue
+                x0 = int(round(cx + col * cs))
+                x1 = int(round(cx + (col + 1) * cs))
+                ww = max(1, x1 - x0)
+                cv.rect(x0, y0, ww, hh, color)
                 if bold:
-                    cv.line(x0 + 1, y0, x1 + 1, y1, color, lw)
-                # serif ticks on long vertical stems
-                if ax == bx and abs(by - ay) >= 6:
-                    tick = max(1, int(round(1.8 * scale)))
-                    for yy, xx in ((ay, ax), (by, bx)):
-                        ty = int(round(y - 12 * scale + yy * scale))
-                        tx = int(round(cx + xx * scale))
-                        cv.hline(tx - tick, tx + tick, ty, color, lw)
-                        if bold:
-                            cv.hline(tx - tick + 1, tx + tick + 1, ty, color, lw)
-        cx += (adv + TRACK) * scale
+                    cv.rect(x0 + 1, y0, ww, hh, color)
+        cx += (adv + TRACK) * cs
     return cx
 
 
 def wrap(text, scale, max_w):
     """Word-wrap to lines fitting max_w; returns list of lines."""
-    lines = []
+    out = []
     for para in text.split('\n'):
-        words = para.split(' ')
-        cur = ''
-        for wd in words:
-            trial = (cur + ' ' + wd).strip()
-            if text_width(trial, scale) <= max_w or not cur:
-                cur = trial
+        line = ''
+        for word in para.split(' '):
+            cand = (line + ' ' + word).strip()
+            if not line or text_width(cand, scale) <= max_w:
+                line = cand
             else:
-                lines.append(cur)
-                cur = wd
-        if cur:
-            lines.append(cur)
-    return lines
+                out.append(line)
+                line = word
+        if line:
+            out.append(line)
+    return out
 
 
 def draw_lines(cv, x, y, lines, scale, color, leading, bold=False):
@@ -515,187 +529,279 @@ MAP_PLACES = ['1 New York', '2 Chagai', '3 Greenbelt', '4 Fort Hood',
               '9 Geneva', '10 Kathmandu', '11 New York', '12 Nagpur',
               '13 Kolkata']
 
+
 # ---------------------------------------------------------------- illustrations
-# Each scene is drawn in a box (x, y, w, h). Small, specific, recognisable.
+# Each scene is drawn in a box (x, y, w, h): big cards get 96x96, small
+# cards 68x68. Every scene is a fresh composition for its story — a gold
+# coin and a falling chart for Bitcoin, a tunnelled mountain for the mine,
+# and so on. Coordinates are fractions of the box so both sizes work.
 
 def scene_bitcoin(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (226, 232, 238))
-    cx, cy = x + w // 4, y + h // 2
-    cv.circle(cx, cy, 16, (212, 175, 55))
-    cv.circle(cx, cy, 12, (232, 195, 90))
-    draw_text(cv, cx - 4, cy + 6, '$', 1.0, (120, 90, 20), bold=True)
-    pts = [(x + w // 2, y + 10), (x + 2 * w // 3, y + h // 3),
-           (x + 5 * w // 6, y + 2 * h // 3), (x + w - 6, y + h - 8)]
+    cv.rect(x, y, w, h, (228, 233, 240))
+    # faint grid
+    for gx in range(x + 8, x + w, 12):
+        cv.vline(gx, y + 6, y + h - 6, (205, 212, 222), 1)
+    # gold coin, left
+    cx, cy = x + w // 3, y + h // 2 - 2
+    cv.circle(cx, cy, 19, (190, 150, 40))
+    cv.circle(cx, cy, 16, (222, 182, 70))
+    cv.circle(cx, cy, 13, (190, 150, 40), fill=False)
+    draw_text(cv, cx - 4, cy + 7, 'B', 1.1, (110, 80, 15), bold=True)
+    # falling chart, right, with an arrowhead at the end
+    pts = [(x + w // 2, y + 12), (x + 3 * w // 5, y + h // 3),
+           (x + 4 * w // 5, y + h // 2), (x + w - 8, y + h - 10)]
     for (ax, ay), (bx, by) in zip(pts, pts[1:]):
         cv.line(ax, ay, bx, by, RED, 3)
+    ex, ey = pts[-1]
+    cv.line(ex, ey, ex - 8, ey - 2, RED, 2)
+    cv.line(ex, ey, ex - 2, ey - 8, RED, 2)
 
 
 def scene_mine(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (232, 224, 204))
-    cv.polygon([(x + 4, y + h - 10), (x + w // 2, y + 8),
-                (x + w - 4, y + h - 10)], (150, 130, 100))
-    cv.polygon([(x + w // 2 - 6, y + 16), (x + w // 2, y + 8),
-                (x + w // 2 + 6, y + 16)], (200, 190, 170))
-    cv.line(x + 12, y + h - 10, x + 18, y + 14, INK, 2)
-    cv.line(x + 24, y + h - 10, x + 18, y + 14, INK, 2)
-    cv.hline(x + 12, x + 24, y + 20, INK, 2)
-    cv.circle(x + 18, y + 12, 3, RED)
+    cv.rect(x, y, w, h, (234, 226, 206))
+    # twin peaks
+    cv.polygon([(x + 2, y + h - 8), (x + w // 3, y + 6),
+                (x + 2 * w // 3, y + h - 8)], (140, 118, 88))
+    cv.polygon([(x + w // 3, y + h - 8), (x + 3 * w // 4, y + 14),
+                (x + w - 2, y + h - 8)], (118, 98, 72))
+    cv.polygon([(x + w // 3 - 5, y + 12), (x + w // 3, y + 6),
+                (x + w // 3 + 5, y + 12)], WHITE)
+    # tunnel mouth at the foot of the left peak
+    tx = x + w // 3
+    cv.rect(tx - 9, y + h - 22, 18, 14, (40, 32, 24))
+    cv.circle(tx, y + h - 22, 9, (40, 32, 24))
+    cv.rect(tx - 9, y + h - 22, 18, 3, (40, 32, 24))
+    # rails running out of the tunnel
+    cv.line(tx - 4, y + h - 8, tx - 10, y + h - 2, INK, 2)
+    cv.line(tx + 4, y + h - 8, tx + 10, y + h - 2, INK, 2)
+    cv.hline(tx - 8, tx + 8, y + h - 4, INK, 1)
+    # red flag on the right peak
+    fx = x + 3 * w // 4
+    cv.vline(fx, y + 6, y + 16, INK, 2)
+    cv.polygon([(fx, y + 6), (fx + 10, y + 9), (fx, y + 12)], RED)
 
 
 def scene_gavel(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (238, 230, 214))
-    cv.line(x + 10, y + 12, x + w - 12, y + 30, (90, 60, 40), 5)
-    cv.line(x + w - 12, y + 30, x + w - 24, y + h - 12, (120, 90, 60), 3)
-    cv.ellipse(x + w // 2 - 14, y + h - 16, 14, 5, (150, 120, 80))
-    cv.vline(x + 10, y + h - 26, y + h - 8, INK, 2)
-    cv.hline(x + 4, x + 16, y + h - 26, INK, 2)
-    cv.hline(x + 4, x + 16, y + h - 8, INK, 2)
-    cv.vline(x + w - 14, y + h - 26, y + h - 8, INK, 2)
-    cv.hline(x + w - 20, x + w - 8, y + h - 26, INK, 2)
-    cv.hline(x + w - 20, x + w - 8, y + h - 8, INK, 2)
-    cv.line(x + 10, y + h - 26, x + w - 14, y + h - 26, INK, 1)
+    cv.rect(x, y, w, h, (240, 232, 216))
+    # sound block
+    bx, by = x + w // 2, y + h - 14
+    cv.rect(bx - 18, by - 3, 36, 6, (150, 120, 80))
+    cv.rect(bx - 14, by - 8, 28, 5, (170, 140, 95))
+    # gavel head, tilted, and its handle
+    hx, hy = x + w // 2 - 6, y + h // 3
+    cv.polygon([(hx - 16, hy - 6), (hx + 12, hy - 12), (hx + 16, hy - 2),
+                (hx - 12, hy + 4)], (96, 64, 42))
+    cv.line(hx + 8, hy - 4, hx - 14, hy + 26, (130, 98, 62), 4)
+    # motion ticks beside the head
+    cv.line(hx - 22, hy - 10, hx - 16, hy - 14, INK, 2)
+    cv.line(hx - 24, hy - 2, hx - 18, hy - 4, INK, 2)
+    # docket lines at the bottom
+    cv.hline(x + 8, x + w - 8, y + h - 6, LIGHT, 1)
 
 
 def scene_helmet(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (220, 228, 216))
+    cv.rect(x, y, w, h, (222, 230, 218))
     cx = x + w // 2
-    cv.ellipse(cx, y + 20, 18, 12, (40, 90, 160))
-    cv.rect(cx - 20, y + 30, 40, 5, (30, 70, 130))
-    cv.rect(cx - 2, y + 32, 4, 12, WHITE)
-    cv.vline(cx - 20, y + 38, y + h - 8, (90, 120, 90), 2)
-    for i in range(4):
-        yy = y + 40 + i * 6
-        cv.line(cx - 20, yy, cx - 12, yy + 4, GREEN, 2)
-    cv.line(cx + 20, y + h - 8, cx + 12, y + h - 20, GREEN, 2)
+    # dome: a filled ellipse with its lower half covered back to background
+    cv.ellipse(cx, y + 22, 20, 13, (44, 92, 158))
+    cv.rect(cx - 20, y + 23, 40, 12, (222, 230, 218))
+    # brim and star
+    cv.rect(cx - 23, y + 22, 46, 4, (32, 70, 128))
+    cv.polygon([(cx, y + 10), (cx + 2, y + 15), (cx + 7, y + 15),
+                (cx + 3, y + 18), (cx + 5, y + 23), (cx, y + 20),
+                (cx - 5, y + 23), (cx - 3, y + 18), (cx - 7, y + 15),
+                (cx - 2, y + 15)], WHITE)
+    # chin strap and rank bars
+    cv.line(cx - 12, y + 26, cx - 8, y + h - 10, (60, 60, 60), 2)
+    for k in range(3):
+        yy = y + h - 24 + k * 6
+        cv.hline(cx + 6, cx + 18, yy, GREEN, 2)
 
 
 def scene_chess(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (236, 228, 210))
-    s = (min(w, h) - 8) // 4
+    cv.rect(x, y, w, h, (238, 230, 212))
+    s = (min(w, h) - 10) // 4
     ox, oy = x + (w - 4 * s) // 2, y + (h - 4 * s) // 2
     for r in range(4):
         for c in range(4):
-            if (r + c) % 2 == 0:
-                cv.rect(ox + c * s, oy + r * s, s, s, (60, 45, 35))
-            else:
-                cv.rect(ox + c * s, oy + r * s, s, s, CREAM)
-    kx, ky = ox + s, oy + s
-    cv.rect(kx + 2, ky + s - 6, s - 4, 6, INK)
-    cv.line(kx + 3, ky + s - 6, kx + s - 4, ky + 2, INK, 3)
-    cv.line(kx + s - 4, ky + 2, kx + s - 2, ky + 6, INK, 3)
-    cv.circle(ox + 3 * s + s // 2, oy + 2 * s + s // 2, s // 3, WHITE)
-    cv.circle(ox + 3 * s + s // 2, oy + 2 * s + s // 2, s // 3, INK, fill=False)
+            col = (58, 44, 34) if (r + c) % 2 else CREAM
+            cv.rect(ox + c * s, oy + r * s, s, s, col)
+    cv.rect_outline(ox, oy, 4 * s, 4 * s, INK, 1)
+    # white king: crown polygon on a base, top-left area
+    kx, ky = ox + s // 2, oy + s // 2
+    cv.polygon([(kx - 4, ky + 5), (kx - 4, ky - 3), (kx - 1, ky),
+                (kx, ky - 5), (kx + 1, ky), (kx + 4, ky - 3),
+                (kx + 4, ky + 5)], WHITE)
+    cv.rect(kx - 5, ky + 5, 10, 3, WHITE)
+    # black pawn: round head on a tapered body, lower right
+    px, py = ox + 3 * s + s // 2, oy + 2 * s + s // 2
+    cv.circle(px, py - 2, 3, INK)
+    cv.polygon([(px - 4, py + 5), (px - 2, py + 1), (px + 2, py + 1),
+                (px + 4, py + 5)], INK)
+    # last-move arrow
+    cv.line(ox + s + 2, oy + 3 * s - 2, ox + 3 * s - 2, oy + 3 * s - 2,
+            RED, 2)
 
 
 def scene_flame(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (238, 228, 210))
+    cv.rect(x, y, w, h, (240, 230, 212))
     cx = x + w // 2
-    cv.ellipse(cx, y + h - 18, 16, 12, (230, 120, 40))
-    cv.ellipse(cx, y + h - 22, 10, 9, (240, 200, 60))
-    cv.ellipse(cx, y + h - 26, 5, 6, (250, 230, 120))
-    import math
-    for a in (200, 240, 300, 340):
-        r = math.radians(a)
-        cv.line(cx, y + h - 30, int(cx + 20 * math.cos(r)),
-                int(y + h - 30 + 20 * math.sin(r)), (200, 90, 40), 2)
-    cv.circle(x + 12, y + 12, 4, (120, 120, 120))
-    cv.circle(x + w - 12, y + 16, 3, (120, 120, 120))
+    # smoke puffs
+    for sx, sy, sr in ((x + 12, y + 12, 5), (x + 22, y + 8, 4),
+                       (x + w - 14, y + 10, 5)):
+        cv.circle(sx, sy, sr, (150, 150, 148))
+    # flame: outer orange tongue, inner yellow tongue
+    cv.polygon([(cx - 14, y + h - 10), (cx - 12, y + h // 2),
+                (cx - 4, y + h // 3), (cx + 2, y + 10), (cx + 8, y + h // 3),
+                (cx + 14, y + h // 2), (cx + 14, y + h - 10)],
+               (225, 110, 35))
+    cv.polygon([(cx - 7, y + h - 10), (cx - 6, y + 2 * h // 3),
+                (cx, y + h // 3), (cx + 6, y + 2 * h // 3),
+                (cx + 7, y + h - 10)], (245, 205, 70))
+    # ground
+    cv.hline(x + 6, x + w - 6, y + h - 8, (120, 100, 80), 2)
 
 
 def scene_flood(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (210, 224, 232))
-    for i in range(5):
-        xx = x + 8 + i * 14
-        cv.line(xx, y + 6, xx - 4, y + 18, BLUE, 2)
+    cv.rect(x, y, w, h, (212, 226, 234))
+    # rain, slanting
+    for i in range(6):
+        xx = x + 6 + i * 11
+        cv.line(xx, y + 5, xx - 3, y + 15, BLUE, 2)
+    # tent
     cx = x + w // 2
-    cv.polygon([(cx - 20, y + h - 8), (cx, y + h - 34), (cx + 20, y + h - 8)],
-               (200, 190, 160))
-    cv.line(cx, y + h - 34, cx, y + h - 8, (120, 100, 70), 2)
+    cv.polygon([(cx - 22, y + h - 12), (cx, y + h - 40), (cx + 22, y + h - 12)],
+               (205, 195, 165))
+    cv.line(cx, y + h - 40, cx, y + h - 12, (130, 110, 75), 2)
+    cv.polygon([(cx - 5, y + h - 12), (cx, y + h - 24), (cx + 5, y + h - 12)],
+               (90, 80, 60))
+    # flood water: two zigzag wave rows
     for k in range(2):
-        yy = y + h - 8 + k * 4
-        for xx in range(x + 4, x + w - 4, 12):
-            cv.line(xx, yy, xx + 6, yy - 3, BLUE, 2)
-            cv.line(xx + 6, yy - 3, xx + 12, yy, BLUE, 2)
+        yy = y + h - 10 + k * 5
+        prev = None
+        for xx in range(x + 4, x + w - 3, 8):
+            pt = (xx, yy - 3 if (xx // 8) % 2 else yy)
+            if prev is not None:
+                cv.line(prev[0], prev[1], pt[0], pt[1], BLUE, 2)
+            prev = pt
 
 
 def scene_parliament(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (233, 224, 200))
+    cv.rect(x, y, w, h, (235, 226, 202))
     cx = x + w // 2
-    cv.ellipse(cx, y + h // 5, w // 6, h // 6, (120, 90, 60))
-    cv.rect(cx - w // 5, y + h // 4, 2 * w // 5, max(2, h // 20), (120, 90, 60))
-    n = 5
-    for i in range(n):
-        ccx = x + w // 10 + i * (w * 4 // 5) // (n - 1)
-        cv.vline(ccx, y + h // 3, y + 4 * h // 5, (90, 70, 50), 3)
-    cv.hline(x + w // 12, x + w - w // 12, y + h // 3, (90, 70, 50), 3)
-    cv.rect(x, y + 4 * h // 5, w, h // 5, GREEN)
-    cv.vline(cx, y + 2, y + h // 6, INK, 1)
-    cv.line(cx, y + 2, cx + w // 8, y + h // 12, RED, 2)
+    # dome: a filled circle with its lower half covered back to background
+    cv.circle(cx, y + h // 4, w // 7, (118, 88, 58))
+    cv.rect(cx - w // 7, y + h // 4 + 1, 2 * w // 7, w // 7, (235, 226, 202))
+    # flag on the dome
+    cv.vline(cx, y + 4, y + h // 4 - w // 7 + 2, INK, 1)
+    cv.polygon([(cx, y + 4), (cx + 9, y + 7), (cx, y + 10)], RED)
+    # entablature and four columns
+    cv.rect(cx - w // 3, y + h // 3, 2 * w // 3, 4, (118, 88, 58))
+    for i in range(4):
+        ccx = cx - w // 4 + i * (w // 6)
+        cv.vline(ccx, y + h // 3 + 4, y + 4 * h // 5, (96, 72, 48), 3)
+    # steps
+    for k in range(3):
+        yy = y + 4 * h // 5 + k * 4
+        cv.hline(x + 8 + k * 4, x + w - 8 - k * 4, yy, (150, 130, 100), 2)
 
 
 def scene_bank(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (228, 230, 236))
+    cv.rect(x, y, w, h, (230, 232, 238))
     cx = x + w // 2
-    cv.polygon([(cx - 26, y + 10), (cx, y + 2), (cx + 26, y + 10)],
-               (90, 90, 110))
-    for i in range(3):
-        ccx = cx - 18 + i * 18
-        cv.vline(ccx, y + 14, y + h - 14, (90, 90, 110), 3)
-    cv.hline(cx - 26, cx + 26, y + h - 12, (90, 90, 110), 3)
-    cv.hline(cx - 26, cx + 26, y + 12, (90, 90, 110), 2)
-    draw_text(cv, cx - 4, y + h - 4, '€', 0.9, GOLD, bold=True)
+    # pediment
+    cv.polygon([(cx - 28, y + 12), (cx, y + 2), (cx + 28, y + 12)],
+               (96, 96, 116))
+    # four columns on a plinth
+    for i in range(4):
+        ccx = cx - 21 + i * 14
+        cv.rect(ccx - 2, y + 16, 4, h - 34, (96, 96, 116))
+        cv.rect(ccx - 3, y + 14, 6, 3, (96, 96, 116))
+    cv.hline(cx - 28, cx + 28, y + h - 16, (96, 96, 116), 3)
+    cv.hline(cx - 28, cx + 28, y + 14, (96, 96, 116), 2)
+    # euro sign in the doorway
+    draw_text(cv, cx - 5, y + h - 20, '€', 1.0, GOLD, bold=True)
 
 
 def scene_mountains(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (222, 232, 226))
-    cv.polygon([(x + 4, y + h - 10), (x + w // 3, y + 8),
-                (x + w // 2, y + h - 10)], (90, 100, 110))
-    cv.polygon([(x + w // 3, y + h - 10), (x + 2 * w // 3, y + 2),
-                (x + w - 4, y + h - 10)], (70, 80, 95))
-    cv.polygon([(x + w // 3 - 5, y + 14), (x + w // 3, y + 8),
-                (x + w // 3 + 5, y + 14)], WHITE)
-    cv.polygon([(x + 2 * w // 3 - 6, y + 10), (x + 2 * w // 3, y + 2),
-                (x + 2 * w // 3 + 6, y + 10)], WHITE)
-    for k in range(3):
-        yy = y + h - 12 + k * 4
-        cv.hline(x + 4, x + w - 5, yy, BLUE, 1)
-    cv.polygon([(x + w - 22, y + h - 22), (x + w - 12, y + h - 22),
-                (x + w - 8, y + h - 12), (x + w - 26, y + h - 12)], RED)
+    cv.rect(x, y, w, h, (224, 234, 228))
+    # sun
+    cv.circle(x + w - 14, y + 12, 6, (230, 190, 80))
+    # two peaks, snow-capped
+    cv.polygon([(x + 2, y + h - 8), (x + w // 3, y + 10),
+                (x + 2 * w // 3, y + h - 8)], (96, 106, 118))
+    cv.polygon([(x + w // 3, y + h - 8), (x + 2 * w // 3, y + 4),
+                (x + w - 2, y + h - 8)], (76, 86, 100))
+    cv.polygon([(x + w // 3 - 6, y + 16), (x + w // 3, y + 10),
+                (x + w // 3 + 6, y + 16)], WHITE)
+    cv.polygon([(x + 2 * w // 3 - 7, y + 12), (x + 2 * w // 3, y + 4),
+                (x + 2 * w // 3 + 7, y + 12)], WHITE)
+    # river zigzag at the foot
+    prev = None
+    for xx in range(x + 4, x + w - 3, 10):
+        pt = (xx, y + h - 12 if (xx // 10) % 2 else y + h - 8)
+        if prev is not None:
+            cv.line(prev[0], prev[1], pt[0], pt[1], BLUE, 2)
+        prev = pt
+    # red relief tent
+    tx = x + w - 24
+    cv.polygon([(tx - 8, y + h - 16), (tx, y + h - 26), (tx + 8, y + h - 16)],
+               RED)
 
 
 def scene_zeta(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (230, 228, 238))
-    pts = []
-    import math as _math
-    for i in range(41):
-        xx = x + 6 + i * (w - 12) // 40
-        yy = y + h // 2 + int(9 * _math.sin(i * 0.55) * (1 - i / 55.0))
-        pts.append((xx, yy))
-    for (ax, ay), (bx, by) in zip(pts, pts[1:]):
-        cv.line(ax, ay, bx, by, BLUE, 2)
-    cv.hline(x + 4, x + w - 5, y + h // 2 + 16, INK, 1)
-    cv.rect(x + 6, y + 6, 20, 12, (30, 40, 55))
-    cv.rect(x + 9, y + 9, 14, 6, (70, 110, 140))
+    cv.rect(x, y, w, h, (232, 230, 240))
+    # axes
+    cv.vline(x + 8, y + 6, y + h - 10, INK, 1)
+    cv.hline(x + 8, x + w - 6, y + h - 10, INK, 1)
+    # five falling candles
+    tops = [14, 20, 28, 36, 44]
+    for i, top in enumerate(tops):
+        bx = x + 16 + i * 11
+        cv.vline(bx + 3, y + top - 4, y + top + 16, RED, 1)
+        cv.rect(bx, y + top, 7, 12, RED)
+    # trend arrow across the candles
+    cv.line(x + 14, y + 12, x + w - 8, y + h - 18, RED, 2)
+    cv.line(x + w - 8, y + h - 18, x + w - 16, y + h - 18, RED, 2)
+    cv.line(x + w - 8, y + h - 18, x + w - 8, y + h - 26, RED, 2)
 
 
 def scene_cricket(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (222, 232, 210))
-    cx = x + w // 2
+    cv.rect(x, y, w, h, (224, 234, 212))
+    # pitch lines
+    cv.hline(x + 6, x + w - 6, y + h - 12, (190, 200, 170), 1)
+    cv.hline(x + 6, x + w - 6, y + h - 28, (190, 200, 170), 1)
+    # stumps and bails, left
+    sx = x + 14
     for i in range(3):
-        cv.vline(cx - 6 + i * 6, y + h - 26, y + h - 8, (200, 170, 60), 2)
-    cv.hline(cx - 6, cx + 6, y + h - 27, (200, 170, 60), 2)
-    cv.circle(x + w - 16, y + 14, 5, RED)
-    cv.line(x + 10, y + h - 8, x + w // 2 - 8, y + h // 2, (150, 110, 70), 4)
+        cv.vline(sx + i * 5, y + h - 28, y + h - 12, (205, 175, 60), 2)
+    cv.hline(sx, sx + 10, y + h - 29, (205, 175, 60), 2)
+    # bat, leaning, and ball
+    cv.line(x + w - 24, y + h - 12, x + w - 12, y + h // 2, (150, 110, 70), 4)
+    cv.line(x + w - 12, y + h // 2, x + w - 8, y + h // 3, (120, 88, 55), 3)
+    cv.circle(x + w - 14, y + 14, 5, RED)
+    cv.line(x + w - 17, y + 11, x + w - 11, y + 17, WHITE, 1)
 
 
 def scene_mic(cv, x, y, w, h):
-    cv.rect(x, y, w, h, (236, 230, 216))
+    cv.rect(x, y, w, h, (238, 232, 218))
     cx = x + w // 2
-    cv.rect(cx - 20, y + h - 22, 40, 16, (120, 90, 60))
-    cv.rect(cx - 24, y + h - 26, 48, 4, (90, 70, 50))
-    cv.vline(cx, y + 12, y + h - 26, INK, 2)
-    cv.circle(cx, y + 10, 6, INK)
-    cv.circle(cx, y + 10, 3, (200, 200, 200))
+    # microphone: round head, grille lines, stem, base
+    cv.circle(cx, y + 12, 7, INK)
+    cv.hline(cx - 5, cx + 5, y + 9, (200, 200, 200), 1)
+    cv.hline(cx - 6, cx + 6, y + 13, (200, 200, 200), 1)
+    cv.vline(cx, y + 19, y + h - 24, INK, 2)
+    cv.ellipse(cx, y + h - 22, 12, 4, INK)
+    # sound arcs to the right
+    for rr in (12, 18):
+        for k in range(5):
+            ang = -0.9 + k * 0.45
+            px = int(cx + 12 + rr * math.cos(ang))
+            py = int(y + 12 + rr * math.sin(ang))
+            cv.set(px, py, INK2)
+    # podium front
+    cv.polygon([(cx - 20, y + h - 6), (cx - 14, y + h - 20),
+                (cx + 14, y + h - 20), (cx + 20, y + h - 6)], (122, 92, 62))
 
 
 SCENES = {1: scene_bitcoin, 2: scene_mine, 3: scene_gavel,
@@ -705,29 +811,38 @@ SCENES = {1: scene_bitcoin, 2: scene_mine, 3: scene_gavel,
           13: scene_mic}
 
 # ---------------------------------------------------------------- world map
+# Simplified continent outlines, hand-picked from an atlas memory: each
+# list runs clockwise around one landmass as (longitude, latitude) pairs.
+# The strip uses a plain equirectangular projection, longitude -180..180
+# across the width and latitude 75..-55 down the height.
 CONTINENTS = [
-    [(-168, 66), (-140, 70), (-125, 71), (-110, 68), (-95, 69), (-85, 66),
-     (-80, 73), (-70, 62), (-65, 60), (-55, 52), (-60, 46), (-70, 42),
-     (-75, 35), (-80, 32), (-81, 26), (-90, 21), (-95, 19), (-97, 16),
-     (-92, 14), (-86, 12), (-83, 9), (-79, 9), (-83, 13), (-90, 14),
-     (-95, 16), (-100, 18), (-105, 20), (-110, 23), (-114, 28), (-120, 34),
-     (-124, 40), (-124, 48), (-130, 55), (-140, 60), (-155, 58), (-165, 60)],
-    [(-79, 9), (-75, 11), (-72, 12), (-64, 11), (-60, 8), (-55, 6),
-     (-52, 4), (-50, 0), (-44, -3), (-38, -5), (-35, -8), (-40, -20),
-     (-48, -27), (-55, -34), (-58, -38), (-65, -41), (-68, -50), (-70, -54),
-     (-73, -50), (-73, -40), (-73, -30), (-70, -20), (-75, -15), (-80, -6),
-     (-81, -1), (-80, 3)],
-    [(-17, 15), (-17, 21), (-13, 27), (-9, 32), (-5, 35), (0, 36),
+    # North America, Alaska around to Panama
+    [(-166, 66), (-150, 70), (-135, 69), (-122, 70), (-110, 68), (-95, 69),
+     (-85, 66), (-80, 70), (-72, 62), (-64, 58), (-55, 52), (-60, 46),
+     (-66, 44), (-70, 41), (-75, 36), (-80, 32), (-81, 26), (-85, 21),
+     (-90, 20), (-95, 18), (-97, 16), (-92, 14), (-86, 12), (-82, 9),
+     (-79, 8), (-84, 13), (-90, 14), (-96, 16), (-101, 18), (-106, 21),
+     (-111, 24), (-115, 29), (-120, 34), (-124, 40), (-124, 48), (-129, 54),
+     (-138, 59), (-148, 60), (-158, 58), (-164, 60)],
+    # South America
+    [(-79, 9), (-75, 11), (-71, 12), (-64, 11), (-59, 8), (-54, 5),
+     (-51, 4), (-49, 0), (-43, -3), (-37, -5), (-35, -8), (-39, -16),
+     (-41, -22), (-48, -27), (-55, -34), (-58, -38), (-65, -41), (-68, -50),
+     (-70, -54), (-73, -50), (-73, -40), (-72, -30), (-71, -20), (-75, -15),
+     (-79, -7), (-81, -1), (-80, 4)],
+    # Africa
+    [(-17, 15), (-16, 21), (-13, 27), (-9, 32), (-5, 35), (0, 36),
      (10, 37), (11, 34), (19, 32), (25, 32), (30, 31), (32, 31), (34, 28),
-     (36, 22), (38, 18), (40, 15), (43, 12), (48, 11), (51, 11), (51, 2),
-     (48, -2), (42, -5), (40, -10), (39, -15), (36, -20), (32, -26),
-     (28, -33), (20, -35), (17, -32), (14, -22), (12, -15), (12, -6),
-     (9, 0), (9, 4), (-3, 5), (-8, 5), (-13, 8), (-17, 12)],
-    [(-10, 36), (-9, 43), (-2, 48), (0, 50), (2, 51), (5, 53), (8, 57),
-     (10, 59), (5, 60), (5, 62), (10, 64), (18, 69), (25, 71), (30, 70),
-     (40, 68), (50, 69), (60, 69), (70, 73), (80, 73), (90, 75), (100, 77),
-     (110, 74), (120, 73), (130, 72), (140, 72), (150, 70), (158, 66),
-     (162, 60), (158, 52), (150, 59), (142, 55), (140, 50), (135, 43),
+     (36, 22), (38, 18), (40, 15), (43, 12), (48, 11), (51, 10), (51, 3),
+     (48, -2), (42, -5), (40, -11), (38, -16), (35, -21), (32, -26),
+     (28, -33), (19, -35), (16, -31), (13, -21), (12, -14), (12, -6),
+     (9, 0), (9, 4), (3, 6), (-4, 5), (-8, 5), (-13, 8), (-17, 12)],
+    # Eurasia, Iberia around to Iberia again via Siberia and SE Asia
+    [(-10, 36), (-9, 43), (-2, 48), (0, 50), (3, 51), (6, 53), (8, 57),
+     (10, 59), (5, 60), (5, 62), (11, 64), (18, 69), (25, 71), (31, 70),
+     (40, 68), (50, 69), (60, 69), (68, 73), (78, 73), (88, 75), (98, 77),
+     (108, 74), (118, 73), (128, 72), (138, 72), (148, 70), (157, 66),
+     (162, 60), (158, 52), (150, 59), (141, 55), (140, 50), (135, 43),
      (130, 42), (127, 40), (122, 38), (120, 32), (115, 23), (110, 20),
      (108, 18), (105, 10), (103, 8), (100, 6), (98, 10), (95, 15),
      (92, 21), (89, 22), (86, 20), (80, 15), (77, 8), (75, 12), (73, 16),
@@ -735,10 +850,12 @@ CONTINENTS = [
      (48, 30), (44, 29), (42, 31), (39, 31), (36, 36), (33, 36), (30, 36),
      (27, 37), (26, 38), (23, 36), (20, 40), (18, 40), (15, 44), (12, 44),
      (8, 44), (3, 43), (0, 40), (-2, 37), (-6, 36)],
+    # Australia
     [(114, -22), (114, -30), (115, -35), (120, -34), (125, -32), (130, -32),
      (135, -35), (138, -35), (140, -38), (145, -38), (150, -37), (153, -32),
      (153, -27), (150, -22), (146, -19), (142, -15), (142, -11), (137, -12),
      (135, -15), (132, -12), (130, -13), (126, -14), (122, -17), (118, -20)],
+    # Greenland
     [(-45, 60), (-40, 64), (-32, 68), (-25, 70), (-20, 74), (-25, 76),
      (-35, 77), (-50, 76), (-55, 72), (-53, 66), (-48, 62)],
 ]
@@ -746,28 +863,30 @@ CONTINENTS = [
 
 def draw_map(cv, x, y, w, h):
     cv.rect(x, y, w, h, SEA)
-    # graticule: equator and tropics, to orient the strip map
+
+    def proj(lon, lat):
+        px = int(x + (lon + 180) / 360.0 * w)
+        py = int(y + (75 - lat) / 130.0 * h)
+        return px, py
+
+    # graticule: tropics and equator, to orient the strip map
     for lat in (23.5, 0.0, -23.5):
-        gy = int(y + (75 - lat) / 130.0 * h)
+        _, gy = proj(0, lat)
         cv.hline(x, x + w - 1, gy, (190, 205, 212), 1)
     for poly in CONTINENTS:
-        pts = [(int(x + (lon + 180) / 360.0 * w),
-                int(y + (75 - lat) / 130.0 * h)) for lon, lat in poly]
-        cv.polygon(pts, LAND)
+        cv.polygon([proj(lon, lat) for lon, lat in poly], LAND)
     # nudge clustered pins apart so every number stays readable
     OFFSETS = {3: (-12, -6), 6: (-8, -8), 7: (8, 6), 8: (10, 8),
                9: (10, 6), 10: (-10, -6), 11: (12, -6), 12: (6, 8)}
     for card in CARDS:
-        lon, lat = card['pin']
+        px, py = proj(*card['pin'])
         dx, dy = OFFSETS.get(card['n'], (0, 0))
-        px = int(x + (lon + 180) / 360.0 * w) + dx
-        py = int(y + (75 - lat) / 130.0 * h) + dy
+        px, py = px + dx, py + dy
         cv.circle(px, py, 6, RED)
         num = str(card['n'])
         sc = 0.5 if len(num) > 1 else 0.55
         tw = text_width(num, sc)
         draw_text(cv, px - tw / 2, py + 2.5, num, sc, WHITE, bold=True)
-
 
 # ---------------------------------------------------------------- lead chart
 # Bitcoin in $000: all-time high, 200-day and 50-day averages, Friday low.
